@@ -107,7 +107,7 @@ function track(session, telemetry) {
     });
 }
 
-async function withRetry(label, fn, attempts = 2) {
+async function withRetry(label, fn, attempts = 3) {
     for (let i = 1; ; i++) {
         try {
             return await fn();
@@ -118,7 +118,7 @@ async function withRetry(label, fn, attempts = 2) {
     }
 }
 
-async function runAgent(client, { name, root, systemPrompt, prompt, schema, tools, policy }) {
+async function runAgent(client, { name, root, systemPrompt, prompt, schema, tools, policy, validate }) {
     const telemetry = { agent: name, toolCalls: 0, blocked: 0, inputTokens: 0, outputTokens: 0, model: "", ms: 0 };
     const started = Date.now();
     const result = await withRetry(name, async () => {
@@ -134,7 +134,9 @@ async function runAgent(client, { name, root, systemPrompt, prompt, schema, tool
         try {
             const msg = await session.sendAndWait({ prompt, responseSchema: schema }, TIMEOUT_MS);
             if (!schema) return msg?.data.content ?? "";
-            return schema.parse(JSON.parse(msg?.data.content ?? "{}"));
+            const parsed = schema.parse(JSON.parse(msg?.data.content ?? "{}"));
+            validate?.(parsed); // semantic checks beyond the schema; throwing triggers a retry
+            return parsed;
         } finally {
             await session.disconnect();
         }
@@ -203,7 +205,12 @@ try {
             "Merge duplicates (keep every reporter in reportedBy). Recalibrate severity consistently.",
             "Verdict: block if any critical or high security finding remains; approve_with_comments if only medium/low; else approve.",
         ].join("\n"),
-        prompt: `Specialist findings (JSON):\n${JSON.stringify(specialistFindings, null, 2)}`,
+        prompt: `Specialist findings (JSON):\n${JSON.stringify(specialistFindings, null, 2)}\n\nReturn the complete report: a non-empty summary and every verified finding.`,
+        validate: (r) => {
+            if (!r.summary.trim()) throw new Error("lead report has an empty summary");
+            if (r.findings.length === 0 && r.rejectedAsFalsePositive.length === 0)
+                throw new Error("lead report dropped every finding without explanation");
+        },
     });
     final = lead.result;
     telemetryRows.push(lead.telemetry);
